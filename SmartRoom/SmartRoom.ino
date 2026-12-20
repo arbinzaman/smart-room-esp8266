@@ -9,7 +9,7 @@
 // ==================== WIFI CONFIGURATION ====================
 #include "secrets.h" // Copy secrets.example.h -> secrets.h and set WIFI_SSID / WIFI_PASSWORD
 const char* MDNS_HOSTNAME       = "smartroom"; // Accessible at http://smartroom.local
-const char* CLOUD_TELEMETRY_URL = "https://smart-room-esp8266.vercel.app/api/telemetry";
+const char* CLOUD_TELEMETRY_URL = "https://arbin-smart-room.vercel.app/api/telemetry";
 
 // ==================== HARDWARE PIN DEFINITIONS ====================
 // Adjust these if your soldered veroboard wiring differs
