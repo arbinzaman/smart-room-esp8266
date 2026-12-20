@@ -1,12 +1,15 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266mDNS.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecureBearSSL.h>
 #include <EEPROM.h>
 #include <DHT.h>
 
 // ==================== WIFI CONFIGURATION ====================
 #include "secrets.h" // Copy secrets.example.h -> secrets.h and set WIFI_SSID / WIFI_PASSWORD
-const char* MDNS_HOSTNAME = "smartroom"; // Accessible at http://smartroom.local
+const char* MDNS_HOSTNAME       = "smartroom"; // Accessible at http://smartroom.local
+const char* CLOUD_TELEMETRY_URL = "https://smart-room-esp8266.vercel.app/api/telemetry";
 
 // ==================== HARDWARE PIN DEFINITIONS ====================
 // Adjust these if your soldered veroboard wiring differs
@@ -33,6 +36,7 @@ const unsigned long DHT_INTERVAL_MS      = 2500UL;
 const unsigned long GAS_INTERVAL_MS      = 500UL;
 const unsigned long DIST_INTERVAL_MS     = 200UL;
 const unsigned long WIFI_CHECK_MS        = 10000UL;
+const unsigned long CLOUD_SYNC_INTERVAL_MS = 3000UL;
 const unsigned long ECHO_TIMEOUT_US      = 25000UL; // ~425 cm max so loop() stays responsive
 const int           GAS_HYSTERESIS       = 25;
 const int           INTRUDER_HIT_TARGET  = 2;
@@ -45,6 +49,7 @@ const int DIST_MAX_THRESHOLD = 400;
 // ==================== GLOBAL OBJECTS ====================
 DHT* dhtSensor = nullptr;
 ESP8266WebServer server(80);
+BearSSL::WiFiClientSecure cloudClient;
 
 // ==================== SENSOR & ALERT STATE ====================
 uint8_t activeDhtPin   = DHT_PIN;
@@ -81,6 +86,8 @@ unsigned long lastDhtMs       = 0;
 unsigned long lastGasMs       = 0;
 unsigned long lastDistMs      = 0;
 unsigned long lastWifiCheckMs = 0;
+unsigned long lastCloudSyncMs = 0;
+bool          cloudSyncLoggedOk = false;
 bool          mdnsStarted     = false;
 bool          wasConnected    = false;
 
@@ -1177,6 +1184,10 @@ String buildStatusJson() {
   json += pinToLabel(buzzerPin);
   json += F("\",\"buzzerMode\":\"");
   json += buzzerModeName(buzzerMode);
+  json += F("\",\"localIp\":\"");
+  if (WiFi.status() == WL_CONNECTED) {
+    json += WiFi.localIP().toString();
+  }
   json += F("\"}");
   return json;
 }
@@ -1445,6 +1456,139 @@ void maintainWiFi() {
   }
 }
 
+void applyCloudCmd(const String& resp) {
+  int cmdPos = resp.indexOf("\"cmd\":{");
+  if (cmdPos < 0) return;
+  String cmd = resp.substring(cmdPos);
+
+  bool buzChanged = false;
+  uint8_t newPin  = buzzerPin;
+  uint8_t newMode = buzzerMode;
+
+  int pinPos = cmd.indexOf("\"buzzerPin\":\"");
+  if (pinPos >= 0) {
+    int start = pinPos + 13;
+    int end = cmd.indexOf('"', start);
+    if (end > start) {
+      int idx = findFreePinIndexByName(cmd.substring(start, end));
+      if (idx >= 0) {
+        uint8_t cand = FREE_PINS[idx];
+        if (!(dhtFoundOnBoot && cand == activeDhtPin) && cand != buzzerPin) {
+          newPin = cand;
+          buzChanged = true;
+        }
+      }
+    }
+  }
+
+  int modePos = cmd.indexOf("\"buzzerMode\":\"");
+  if (modePos >= 0) {
+    int start = modePos + 14;
+    int end = cmd.indexOf('"', start);
+    if (end > start) {
+      String m = cmd.substring(start, end);
+      uint8_t pm = buzzerMode;
+      if (m == "tone") pm = 0;
+      else if (m == "high") pm = 1;
+      else if (m == "low") pm = 2;
+      if (pm != buzzerMode) {
+        newMode = pm;
+        buzChanged = true;
+      }
+    }
+  }
+
+  if (buzChanged) {
+    applyBuzzerPin(newPin, newMode);
+    saveBuzzerConfig();
+    Serial.printf("[CLOUD CMD] Buzzer pin=%s, mode=%s\n",
+                  pinToLabel(buzzerPin), buzzerModeName(buzzerMode));
+  }
+
+  int armedTrue = cmd.indexOf("\"armed\":true");
+  int armedFalse = cmd.indexOf("\"armed\":false");
+  if (armedTrue >= 0) {
+    securityArmed = true;
+    intruderAlert = false;
+    intruderHits  = 0;
+    alarmMuted    = false;
+    Serial.println(F("[CLOUD CMD] Security Armed"));
+  } else if (armedFalse >= 0) {
+    securityArmed = false;
+    intruderAlert = false;
+    intruderHits  = 0;
+    alarmMuted    = false;
+    Serial.println(F("[CLOUD CMD] Security Disarmed"));
+  }
+
+  int gasPos = cmd.indexOf("\"gasThreshold\":");
+  if (gasPos >= 0) {
+    int g = cmd.substring(gasPos + 15).toInt();
+    if (g >= GAS_MIN_THRESHOLD && g <= GAS_MAX_THRESHOLD) {
+      gasThreshold = g;
+      gasAlert = (gasLevel >= gasThreshold);
+      Serial.printf("[CLOUD CMD] Gas threshold=%d\n", gasThreshold);
+    }
+  }
+
+  int distPos = cmd.indexOf("\"distThreshold\":");
+  if (distPos >= 0) {
+    int d = cmd.substring(distPos + 16).toInt();
+    if (d >= DIST_MIN_THRESHOLD && d <= DIST_MAX_THRESHOLD) {
+      distThreshold = d;
+      Serial.printf("[CLOUD CMD] Dist threshold=%d cm\n", distThreshold);
+    }
+  }
+
+  if (cmd.indexOf("\"buzzerAction\":\"mute\"") >= 0) {
+    alarmMuted      = true;
+    testBeepRunning = false;
+    setBuzzerOutput(false, 0);
+    buzzerActive = false;
+    Serial.println(F("[CLOUD CMD] Buzzer muted"));
+  } else if (cmd.indexOf("\"buzzerAction\":\"test\"") >= 0) {
+    alarmMuted      = false;
+    testBeepRunning = true;
+    testBeepStartMs = millis();
+    Serial.println(F("[CLOUD CMD] Buzzer test started"));
+  }
+
+  updateBuzzer();
+}
+
+void syncCloudTelemetry() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  HTTPClient http;
+  http.setReuse(true);
+  http.setTimeout(2500);
+
+  if (!http.begin(cloudClient, CLOUD_TELEMETRY_URL)) {
+    Serial.println(F("[CLOUD] http.begin() failed"));
+    return;
+  }
+
+  http.addHeader(F("Content-Type"), F("application/json"));
+  String payload = buildStatusJson();
+  int code = http.POST(payload);
+
+  if (code == 200) {
+    String resp = http.getString();
+    if (!cloudSyncLoggedOk) {
+      cloudSyncLoggedOk = true;
+      Serial.printf("[CLOUD] Sync OK (200) -> %s (heap=%u)\n",
+                    CLOUD_TELEMETRY_URL, ESP.getFreeHeap());
+    }
+    applyCloudCmd(resp);
+  } else {
+    cloudSyncLoggedOk = false;
+    Serial.printf("[CLOUD] Sync error %d (%s), heap=%u\n",
+                  code, http.errorToString(code).c_str(), ESP.getFreeHeap());
+  }
+
+  http.end();
+}
+
 // ==================== SETUP & LOOP ====================
 void setup() {
   Serial.begin(115200);
@@ -1475,6 +1619,9 @@ void setup() {
   Serial.printf("[INIT] Gas=%d, Distance=%.1f cm (TRIG=D6, ECHO=D5)\n", gasLevel, distanceCm);
 
   connectWiFiInitial();
+
+  cloudClient.setInsecure();
+  cloudClient.setBufferSizes(4096, 1024);
 
   server.on("/", handleRoot);
   server.on("/api/status", handleStatus);
@@ -1514,6 +1661,11 @@ void loop() {
   if (now - lastWifiCheckMs >= WIFI_CHECK_MS) {
     lastWifiCheckMs = now;
     maintainWiFi();
+  }
+
+  if (now - lastCloudSyncMs >= CLOUD_SYNC_INTERVAL_MS) {
+    lastCloudSyncMs = now;
+    syncCloudTelemetry();
   }
 
   updateBuzzer();
